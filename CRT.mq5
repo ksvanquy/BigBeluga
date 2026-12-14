@@ -31,6 +31,12 @@ enum ENUM_RR_DISPLAY_MODE
    RR_TEXT_ONLY      = 1  // Thu gọn: chỉ hiện dòng chữ R:R trên nhãn CISD
   };
 
+enum ENUM_CISD_CONFIRM_MODE
+  {
+   CISD_EARLY     = 0, // Cho phép CISD từ các nến đã đóng trong C2
+   CISD_CONFIRMED = 1  // Chỉ xét CISD sau khi C2 đóng
+  };
+
 //--- Inputs: HTF
 input group "=== Khung HTF & phạm vi quét ==="
 input ENUM_TIMEFRAMES InpHTF            = PERIOD_H4;     // Khung nến HTF xét mô hình CRT
@@ -59,6 +65,7 @@ input bool            InpHideFinished   = true;          // Ẩn mô hình đã 
 //--- Inputs: LTF
 input group "=== Xác nhận LTF (CISD) & Biểu thị R:R ==="
 input bool                  InpShowCISD     = true;             // Hiển thị CISD trên khung hiện tại (phải nhỏ hơn HTF)
+input ENUM_CISD_CONFIRM_MODE InpCISDMode    = CISD_CONFIRMED;   // EARLY: tính trong C2; CONFIRMED: sau khi C2 đóng
 input int                   InpCISDLookback = 48;               // Số nến LTF tối đa tìm CISD sau điểm phá
 input double                InpMinRR        = 0.0;              // R:R tối thiểu tới TP1 để nhận CISD, 0 = tắt
 input bool                  InpShowRR       = true;             // Hiện R:R tới TP1 trên nhãn CISD
@@ -299,6 +306,7 @@ ENUM_CRT_STATE EvaluatePattern(const bool bull, const datetime c2_start, const i
    int  ext_idx    = -1;
    int  leg_i      = -1;
    int  since_brk  = 0;
+   bool cisd_trigger_before_c2 = false;
    double ext_ref  = bull ? DBL_MAX : -DBL_MAX;
    double level    = 0.0;
 
@@ -350,8 +358,12 @@ ENUM_CRT_STATE EvaluatePattern(const bool bull, const datetime c2_start, const i
                else
                  {
                   bool trig = false;
+                  bool raw_trig = false;
                   if(ext_idx >= 0 && i > ext_idx)
-                     trig = bull ? (cc[i] > level) : (cc[i] < level);
+                     raw_trig = bull ? (cc[i] > level) : (cc[i] < level);
+                  trig = raw_trig && (InpCISDMode == CISD_EARLY || after_c2);
+                  if(raw_trig && InpCISDMode == CISD_CONFIRMED && !after_c2)
+                     cisd_trigger_before_c2 = true;
 
                   if(trig)
                     {
@@ -431,6 +443,18 @@ ENUM_CRT_STATE EvaluatePattern(const bool bull, const datetime c2_start, const i
 
    if((st == ST_VALID || st == ST_CISD) && now_t >= expire_t)
       st = ST_EXPIRED;
+
+   if(want_cisd && !cisd.found)
+     {
+      string break_time   = (brk >= 0) ? TimeToString(tt[brk], TIME_DATE | TIME_MINUTES) : "none";
+      string extreme_time = (ext_idx >= 0) ? TimeToString(tt[ext_idx], TIME_DATE | TIME_MINUTES) : "none";
+      DbgLog("CISD not found | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
+             " | mode=" + EnumToString(InpCISDMode) +
+             " | break=" + break_time +
+             " | extreme=" + extreme_time +
+             " | trigger_before_C2_close=" + (cisd_trigger_before_c2 ? "yes" : "no") +
+             " | bars_since_break=" + IntegerToString(since_brk));
+     }
 
    return(st);
   }
