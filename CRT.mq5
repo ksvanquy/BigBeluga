@@ -57,12 +57,6 @@ input double          InpMaxSweepDepth  = 0.0;           // Maximum sweep depth 
 input bool            InpPremiumDiscount = false;        // Require C2 close in discount (long) / premium (short)
 input bool            InpWaitC3Closed   = false;         // Wait for C3 to close before evaluation (one HTF bar later)
 
-input group "=== C1 ATR Filter (Non-standard) ==="
-input bool            InpUseATRFilter   = true;          // Filter C1 range using ATR
-input int             InpATRPeriod      = 14;            // ATR period on the HTF
-input double          InpMinATRMult     = 0.60;          // Minimum C1 range (ATR multiple)
-input double          InpMaxATRMult     = 2.20;          // Maximum C1 range (ATR multiple)
-
 //--- Inputs: Lifecycle
 input group "=== Pattern Lifecycle ==="
 input ENUM_INVALID_MODE InpInvalidMode  = INV_BY_CLOSE;  // Invalidation rule
@@ -88,7 +82,7 @@ input bool            InpLogSignals     = true;          // Print fresh signals 
 //--- Inputs: Labels / debug
 input group "=== Labels & Debug ==="
 input bool            InpShowLabels     = true;          // Show text labels
-input bool            InpEnableDebugLog = false;         // Log diagnostics to the Experts tab
+input bool            InpEnableDebugLog = true;         // Log diagnostics to the Experts tab
 input string          InpPrefix         = "CRT_CISD_";   // Prefix for chart objects
 
 //--- Inputs: Visual
@@ -113,11 +107,6 @@ struct SCRTConfig
    double                 max_sweep_depth;
    bool                   premium_discount;
    bool                   wait_c3_closed;
-
-   bool                   use_atr_filter;
-   int                    atr_period;
-   double                 min_atr_mult;
-   double                 max_atr_mult;
 
    ENUM_INVALID_MODE      invalid_mode;
    int                    expire_bars;
@@ -214,9 +203,9 @@ struct SCRTSignal
   };
 
 //--- Global state
-int      g_atr_handle        = INVALID_HANDLE;
 datetime g_last_htf_bar_time = 0;
 datetime g_last_ltf_bar_time = 0;
+bool     g_data_incomplete   = false;   // true if HTF/LTF history was not ready during this pass (do not cache the result)
 
 //--- Signal layer state
 #define SIGNAL_MEMORY 64
@@ -239,11 +228,6 @@ SCRTConfig BuildConfigFromInputs()
    cfg.max_sweep_depth    = InpMaxSweepDepth;
    cfg.premium_discount   = InpPremiumDiscount;
    cfg.wait_c3_closed     = InpWaitC3Closed;
-
-   cfg.use_atr_filter     = InpUseATRFilter;
-   cfg.atr_period         = InpATRPeriod;
-   cfg.min_atr_mult       = InpMinATRMult;
-   cfg.max_atr_mult       = InpMaxATRMult;
 
    cfg.invalid_mode       = InpInvalidMode;
    cfg.expire_bars        = InpExpireBars;
@@ -317,6 +301,7 @@ bool ResolvePatternWindow(const SCRTConfig &cfg, const string symbol, const ENUM
    int c2_shift = iBarShift(symbol, cfg.htf, c2_start, true);
    if(c2_shift < 1)
      {
+      g_data_incomplete = true;
       DbgLog(cfg, symbol, chart_tf, "Khong tim thay C2 HTF | time=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES));
       return(false);
      }
@@ -324,6 +309,7 @@ bool ResolvePatternWindow(const SCRTConfig &cfg, const string symbol, const ENUM
    win.c2_close = iTime(symbol, cfg.htf, c2_shift - 1);
    if(win.c2_close <= 0)
      {
+      g_data_incomplete = true;
       DbgLog(cfg, symbol, chart_tf, "Khong xac dinh duoc thoi diem dong C2 | time=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES));
       return(false);
      }
@@ -355,6 +341,7 @@ int LoadClosedEvaluationBars(const SCRTConfig &cfg, const string symbol, const E
    int n = CopyTime(symbol, tf, c2_start, stop_t, tt);
    if(n <= 0)
      {
+      g_data_incomplete = true;
       DbgLog(cfg, symbol, chart_tf, "Evaluate skip | CopyTime=" + IntegerToString(n) +
                                     " | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
                                     " | tf=" + EnumToString(tf));
@@ -367,6 +354,7 @@ int LoadClosedEvaluationBars(const SCRTConfig &cfg, const string symbol, const E
    int cp_c = CopyClose(symbol, tf, c2_start, stop_t, cc);
    if(cp_o < n || cp_h < n || cp_l < n || cp_c < n)
      {
+      g_data_incomplete = true;
       DbgLog(cfg, symbol, chart_tf, "Evaluate skip | incomplete OHLC | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
                                     " | need=" + IntegerToString(n) +
                                     " | copied=" + IntegerToString(cp_o) + "," + IntegerToString(cp_h) + "," +
@@ -613,6 +601,11 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const string symbol, const
       state_time = win.expire_t;
      }
 
+   DbgLog(cfg, symbol, chart_tf, "Eval | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
+                                 " | ltfBars=" + IntegerToString(n) +
+                                 " | state=" + StateName(st) +
+                                 " | cisd=" + (cisd.found ? "found" : "none"));
+
    if(want_cisd && !cisd.found)
      {
       string break_time   = (tr.brk >= 0) ? TimeToString(tt[tr.brk], TIME_DATE | TIME_MINUTES) : "none";
@@ -627,29 +620,14 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const string symbol, const
   }
 
 //--- Nhan dien & khop mau CRT (tach don trach nhiem)
-bool ValidateC1AndATR(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
-                      const int idx_c2, const double c1_rng, const double atr)
+bool ValidateC1(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                const int idx_c2, const double c1_rng)
   {
    if(c1_rng <= 0.0)
      {
       Reject(cfg, symbol, chart_tf, idx_c2, "C1 range <= 0");
       return(false);
      }
-
-   if(cfg.use_atr_filter)
-     {
-      if(atr <= 0.0 || !MathIsValidNumber(atr))
-        {
-         Reject(cfg, symbol, chart_tf, idx_c2, "ATR khong hop le");
-         return(false);
-        }
-      if(c1_rng < cfg.min_atr_mult * atr || c1_rng > cfg.max_atr_mult * atr)
-        {
-         Reject(cfg, symbol, chart_tf, idx_c2, "C1 ngoai bien ATR");
-         return(false);
-        }
-     }
-
    return(true);
   }
 
@@ -722,7 +700,7 @@ bool PassesCRTFilters(const SCRTConfig &cfg, const string symbol, const ENUM_TIM
 bool TryMatchCRT(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
                  const int idx_c2, const datetime &htf_time[], const double &htf_open[],
                  const double &htf_high[], const double &htf_low[], const double &htf_close[],
-                 const double &atr_buf[], SCRTCandidate &out_cand)
+                 SCRTCandidate &out_cand)
   {
    int idx_c1 = idx_c2 + 1;
 
@@ -730,8 +708,7 @@ bool TryMatchCRT(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAM
    double c1_l   = htf_low[idx_c1];
    double c1_rng = c1_h - c1_l;
    double c1_eq  = 0.5 * (c1_h + c1_l);
-   double atr    = cfg.use_atr_filter ? atr_buf[idx_c1] : 0.0;
-   if(!ValidateC1AndATR(cfg, symbol, chart_tf, idx_c2, c1_rng, atr))
+   if(!ValidateC1(cfg, symbol, chart_tf, idx_c2, c1_rng))
       return(false);
 
    double c2_h   = htf_high[idx_c2];
@@ -1088,7 +1065,7 @@ bool CRTSignal_Build(const SCRTConfig &cfg, const string symbol, const ENUM_TIME
 bool CRTSignal_Poll(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
                     const int psec, const int avail, const datetime &htf_time[], const double &htf_open[],
                     const double &htf_high[], const double &htf_low[], const double &htf_close[],
-                    const double &atr_buf[], SCRTSignal &sig)
+                    SCRTSignal &sig)
   {
    sig.valid = false;
 
@@ -1113,7 +1090,7 @@ bool CRTSignal_Poll(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEF
    for(int idx_c2 = 1; idx_c2 <= last_c2; idx_c2++)
      {
       SCRTCandidate cand;
-      if(!TryMatchCRT(cfg, symbol, chart_tf, idx_c2, htf_time, htf_open, htf_high, htf_low, htf_close, atr_buf, cand))
+      if(!TryMatchCRT(cfg, symbol, chart_tf, idx_c2, htf_time, htf_open, htf_high, htf_low, htf_close, cand))
          continue;
 
       if(CRTSignal_IsUsed(cand.t_c1))
@@ -1179,15 +1156,6 @@ int OnInit()
       Print("Canh bao: InpCISDLookback (", cfg.cisd_lookback, ") lon hon so nen LTF trong cua so mo hinh (",
             ltf_per_htf * (cfg.expire_bars > 0 ? cfg.expire_bars : 1), ")");
 
-   if(cfg.use_atr_filter)
-     {
-      g_atr_handle = iATR(symbol, cfg.htf, cfg.atr_period);
-      if(g_atr_handle == INVALID_HANDLE)
-        {
-         Print("Khong the tao handle iATR | GetLastError=", GetLastError());
-         return(INIT_FAILED);
-        }
-     }
    g_last_htf_bar_time = 0;
    g_last_ltf_bar_time = 0;
    DbgLog(cfg, symbol, chart_tf, "Init | HTF=" + EnumToString(cfg.htf) +
@@ -1205,8 +1173,6 @@ void OnDeinit(const int reason)
    SCRTConfig cfg = BuildConfigFromInputs();
 
    DbgLog(cfg, symbol, chart_tf, "Deinit | reason=" + IntegerToString(reason));
-   if(g_atr_handle != INVALID_HANDLE)
-      IndicatorRelease(g_atr_handle);
    ObjectsDeleteAll(0, cfg.prefix);
    ChartRedraw(0);
   }
@@ -1248,21 +1214,14 @@ int OnCalculate(const int rates_total,
       DbgLog(cfg, symbol, chart_tf, "Skip | lookback count too small | count=" + IntegerToString(count));
       return(0);
      }
-   if(cfg.use_atr_filter && BarsCalculated(g_atr_handle) < count + 1)
-     {
-      DbgLog(cfg, symbol, chart_tf, "Skip | ATR not ready | calculated=" + IntegerToString(BarsCalculated(g_atr_handle)) +
-                                    " | required=" + IntegerToString(count + 1));
-      return(0);
-     }
 
    datetime htf_time[];
-   double   htf_open[], htf_high[], htf_low[], htf_close[], atr_buf[];
+   double   htf_open[], htf_high[], htf_low[], htf_close[];
    ArraySetAsSeries(htf_time, true);
    ArraySetAsSeries(htf_open, true);
    ArraySetAsSeries(htf_high, true);
    ArraySetAsSeries(htf_low, true);
    ArraySetAsSeries(htf_close, true);
-   ArraySetAsSeries(atr_buf, true);
 
    int cp_t = CopyTime(symbol, cfg.htf, 0, count + 1, htf_time);
    int cp_o = CopyOpen(symbol, cfg.htf, 0, count + 1, htf_open);
@@ -1270,11 +1229,6 @@ int OnCalculate(const int rates_total,
    int cp_l = CopyLow(symbol, cfg.htf, 0, count + 1, htf_low);
    int cp_c = CopyClose(symbol, cfg.htf, 0, count + 1, htf_close);
    int avail = MathMin(MathMin(cp_t, cp_o), MathMin(MathMin(cp_h, cp_l), cp_c));
-   if(cfg.use_atr_filter)
-     {
-      int cp_a = CopyBuffer(g_atr_handle, 0, 0, count + 1, atr_buf);
-      avail = MathMin(avail, cp_a);
-     }
    if(avail < 4)
      {
       DbgLog(cfg, symbol, chart_tf, "Copy chua du du lieu | avail=" + IntegerToString(avail));
@@ -1283,6 +1237,7 @@ int OnCalculate(const int rates_total,
 
    g_last_htf_bar_time = cur_htf_t;
    g_last_ltf_bar_time = cur_ltf_t;
+   g_data_incomplete   = false;
    ObjectsDeleteAll(0, cfg.prefix);
 
    int psec = PeriodSeconds(cfg.htf);
@@ -1298,7 +1253,7 @@ int OnCalculate(const int rates_total,
    for(int idx_c2 = first_c2; idx_c2 < max_c1 && drawn < cfg.max_patterns; idx_c2++)
      {
       SCRTCandidate cand;
-      if(!TryMatchCRT(cfg, symbol, chart_tf, idx_c2, htf_time, htf_open, htf_high, htf_low, htf_close, atr_buf, cand))
+      if(!TryMatchCRT(cfg, symbol, chart_tf, idx_c2, htf_time, htf_open, htf_high, htf_low, htf_close, cand))
          continue;
 
       accepted++;
@@ -1313,7 +1268,7 @@ int OnCalculate(const int rates_total,
      }
 
    SCRTSignal sig;
-   if(CRTSignal_Poll(cfg, symbol, chart_tf, psec, avail, htf_time, htf_open, htf_high, htf_low, htf_close, atr_buf, sig)
+   if(CRTSignal_Poll(cfg, symbol, chart_tf, psec, avail, htf_time, htf_open, htf_high, htf_low, htf_close, sig)
       && cfg.log_signals)
       CRTSignal_Log(symbol, sig);
 
@@ -1323,8 +1278,15 @@ int OnCalculate(const int rates_total,
                                  " | hidden_finished=" + IntegerToString(hidden_finished) +
                                  " | drawn=" + IntegerToString(drawn));
 
+   // History was not ready on this pass (e.g. first load): do not cache, retry on the next tick
+   if(g_data_incomplete)
+     {
+      DbgLog(cfg, symbol, chart_tf, "Data incomplete | retry on next tick");
+      g_last_htf_bar_time = 0;
+      g_last_ltf_bar_time = 0;
+     }
+
    ChartRedraw(0);
    return(rates_total);
   }
 //+------------------------------------------------------------------+
-
