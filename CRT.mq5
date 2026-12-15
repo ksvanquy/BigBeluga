@@ -3,7 +3,7 @@
 //|   CRT chuan (C1->C2->C3) + vong doi + CISD + che do hien thi R:R |
 //+------------------------------------------------------------------+
 #property copyright "CRT Blueprint v2"
-#property version   "2.50"
+#property version   "2.70"
 #property indicator_chart_window
 #property indicator_buffers 0
 #property indicator_plots   0
@@ -177,13 +177,21 @@ struct SCisdTracker
    double   level;
   };
 
+struct SPatternPalette
+  {
+   color main_clr;
+   color eq_clr;
+   color sl_clr;
+   color rr_clr;
+  };
+
 //--- Global state
 int      g_atr_handle        = INVALID_HANDLE;
 datetime g_last_htf_bar_time = 0;
 datetime g_last_ltf_bar_time = 0;
 
 //+------------------------------------------------------------------+
-//| NHOM HAM THUAN LOGIC (KHONG VE CHART)                            |
+//| NHOM HAM THUAN LOGIC (KHONG VE CHART, TRUYEN RO SYMBOL)          |
 //+------------------------------------------------------------------+
 SCRTConfig BuildConfigFromInputs()
   {
@@ -229,16 +237,17 @@ SCRTConfig BuildConfigFromInputs()
    return(cfg);
   }
 
-void DbgLog(const SCRTConfig &cfg, const string msg)
+void DbgLog(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf, const string msg)
   {
    if(cfg.enable_debug_log)
-      Print("[CRT_DBG | ", _Symbol, " | ", EnumToString((ENUM_TIMEFRAMES)_Period), "] ", msg);
+      Print("[CRT_DBG | ", symbol, " | ", EnumToString(chart_tf), "] ", msg);
   }
 
-void Reject(const SCRTConfig &cfg, const int idx_c2, const string why)
+void Reject(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+            const int idx_c2, const string why)
   {
    if(cfg.enable_debug_log && idx_c2 <= 10)
-      DbgLog(cfg, "C2 idx=" + IntegerToString(idx_c2) + " bi loai: " + why);
+      DbgLog(cfg, symbol, chart_tf, "C2 idx=" + IntegerToString(idx_c2) + " bi loai: " + why);
   }
 
 string StateName(const ENUM_CRT_STATE st)
@@ -260,27 +269,28 @@ bool IsFinishedState(const ENUM_CRT_STATE st)
    return(st == ST_INVALID || st == ST_EXPIRED || st == ST_TP2);
   }
 
-bool ResolvePatternWindow(const SCRTConfig &cfg, const datetime c2_start, SPatternWindow &win)
+bool ResolvePatternWindow(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                          const datetime c2_start, SPatternWindow &win)
   {
    win.c2_close = 0;
    win.c3_end   = 0;
    win.expire_t = 0;
 
-   int c2_shift = iBarShift(_Symbol, cfg.htf, c2_start, true);
+   int c2_shift = iBarShift(symbol, cfg.htf, c2_start, true);
    if(c2_shift < 1)
      {
-      DbgLog(cfg, "Khong tim thay C2 HTF | time=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES));
+      DbgLog(cfg, symbol, chart_tf, "Khong tim thay C2 HTF | time=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES));
       return(false);
      }
 
-   win.c2_close = iTime(_Symbol, cfg.htf, c2_shift - 1);
+   win.c2_close = iTime(symbol, cfg.htf, c2_shift - 1);
    if(win.c2_close <= 0)
      {
-      DbgLog(cfg, "Khong xac dinh duoc thoi diem dong C2 | time=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES));
+      DbgLog(cfg, symbol, chart_tf, "Khong xac dinh duoc thoi diem dong C2 | time=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES));
       return(false);
      }
 
-   win.c3_end = (c2_shift >= 2) ? iTime(_Symbol, cfg.htf, c2_shift - 2) : 0;
+   win.c3_end = (c2_shift >= 2) ? iTime(symbol, cfg.htf, c2_shift - 2) : 0;
 
    if(cfg.expire_bars <= 0)
       win.expire_t = win.c2_close;
@@ -288,14 +298,14 @@ bool ResolvePatternWindow(const SCRTConfig &cfg, const datetime c2_start, SPatte
      {
       int expire_shift = c2_shift - cfg.expire_bars - 1;
       if(expire_shift >= 0)
-         win.expire_t = iTime(_Symbol, cfg.htf, expire_shift);
+         win.expire_t = iTime(symbol, cfg.htf, expire_shift);
      }
 
    return(true);
   }
 
-int LoadClosedEvaluationBars(const SCRTConfig &cfg, const ENUM_TIMEFRAMES tf,
-                             const datetime c2_start, const datetime stop_t,
+int LoadClosedEvaluationBars(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                             const ENUM_TIMEFRAMES tf, const datetime c2_start, const datetime stop_t,
                              datetime &tt[], double &oo[], double &hh[], double &ll[], double &cc[])
   {
    ArraySetAsSeries(tt, false);
@@ -304,29 +314,29 @@ int LoadClosedEvaluationBars(const SCRTConfig &cfg, const ENUM_TIMEFRAMES tf,
    ArraySetAsSeries(ll, false);
    ArraySetAsSeries(cc, false);
 
-   int n = CopyTime(_Symbol, tf, c2_start, stop_t, tt);
+   int n = CopyTime(symbol, tf, c2_start, stop_t, tt);
    if(n <= 0)
      {
-      DbgLog(cfg, "Evaluate skip | CopyTime=" + IntegerToString(n) +
-                  " | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
-                  " | tf=" + EnumToString(tf));
+      DbgLog(cfg, symbol, chart_tf, "Evaluate skip | CopyTime=" + IntegerToString(n) +
+                                    " | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
+                                    " | tf=" + EnumToString(tf));
       return(0);
      }
 
-   int cp_o = CopyOpen(_Symbol, tf, c2_start, stop_t, oo);
-   int cp_h = CopyHigh(_Symbol, tf, c2_start, stop_t, hh);
-   int cp_l = CopyLow(_Symbol, tf, c2_start, stop_t, ll);
-   int cp_c = CopyClose(_Symbol, tf, c2_start, stop_t, cc);
+   int cp_o = CopyOpen(symbol, tf, c2_start, stop_t, oo);
+   int cp_h = CopyHigh(symbol, tf, c2_start, stop_t, hh);
+   int cp_l = CopyLow(symbol, tf, c2_start, stop_t, ll);
+   int cp_c = CopyClose(symbol, tf, c2_start, stop_t, cc);
    if(cp_o < n || cp_h < n || cp_l < n || cp_c < n)
      {
-      DbgLog(cfg, "Evaluate skip | incomplete OHLC | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
-                  " | need=" + IntegerToString(n) +
-                  " | copied=" + IntegerToString(cp_o) + "," + IntegerToString(cp_h) + "," +
-                  IntegerToString(cp_l) + "," + IntegerToString(cp_c));
+      DbgLog(cfg, symbol, chart_tf, "Evaluate skip | incomplete OHLC | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
+                                    " | need=" + IntegerToString(n) +
+                                    " | copied=" + IntegerToString(cp_o) + "," + IntegerToString(cp_h) + "," +
+                                    IntegerToString(cp_l) + "," + IntegerToString(cp_c));
       return(0);
      }
 
-   datetime cur_bar = iTime(_Symbol, tf, 0);
+   datetime cur_bar = iTime(symbol, tf, 0);
    while(n > 0 && tt[n - 1] >= cur_bar)
       n--;
 
@@ -374,6 +384,66 @@ void UpdateCISDExtreme(const bool bull, const int i,
      }
   }
 
+bool ShouldStopCISDSearch(const SCRTConfig &cfg, const datetime bar_t, const datetime c3_end,
+                          SCisdTracker &tr)
+  {
+   if(c3_end > 0 && bar_t >= c3_end)
+     {
+      tr.done = true;
+      return(true);
+     }
+   if(tr.since_brk > cfg.cisd_lookback)
+     {
+      tr.done = true;
+      return(true);
+     }
+   return(false);
+  }
+
+void UpdateCISDBreak(const bool bull, const int i, const double c1_h, const double c1_l,
+                     const double &hh[], const double &ll[], SCisdTracker &tr)
+  {
+   if(tr.brk >= 0)
+      return;
+
+   bool broke = bull ? (ll[i] < c1_l) : (hh[i] > c1_h);
+   if(broke)
+      tr.brk = i;
+  }
+
+bool TryConfirmCISD(const SCRTConfig &cfg, const bool bull, const int i, const bool after_c2,
+                    const double eq, const double sl, const datetime &tt[], const double &cc[],
+                    SCisdTracker &tr, SCisd &cisd, ENUM_CRT_STATE &st)
+  {
+   bool raw_trig = false;
+   if(tr.ext_idx >= 0 && i > tr.ext_idx)
+      raw_trig = bull ? (cc[i] > tr.level) : (cc[i] < tr.level);
+
+   if(raw_trig && cfg.cisd_mode == CISD_CONFIRMED && !after_c2)
+      tr.trigger_before_c2 = true;
+
+   bool trig = raw_trig && (cfg.cisd_mode == CISD_EARLY || after_c2);
+   if(!trig)
+      return(false);
+
+   double risk = bull ? (tr.level - sl) : (sl - tr.level);
+   double rew  = bull ? (eq - tr.level) : (tr.level - eq);
+   double rr1  = (risk > 0.0) ? rew / risk : 0.0;
+   if(cfg.min_rr <= 0.0 || rr1 >= cfg.min_rr)
+     {
+      cisd.found  = true;
+      cisd.t_leg  = tt[tr.leg_i];
+      cisd.t_trig = tt[i];
+      cisd.level  = tr.level;
+      cisd.rr1    = rr1;
+      if(st == ST_VALID)
+         st = ST_CISD;
+     }
+
+   tr.done = true;
+   return(true);
+  }
+
 void UpdateCISD(const SCRTConfig &cfg, const bool bull, const int i, const bool after_c2, const datetime c3_end,
                 const double c1_h, const double c1_l, const double eq, const double sl,
                 const datetime &tt[], const double &oo[], const double &hh[], const double &ll[], const double &cc[],
@@ -388,49 +458,16 @@ void UpdateCISD(const SCRTConfig &cfg, const bool bull, const int i, const bool 
       return;
      }
 
-   if(tr.brk < 0)
-     {
-      bool broke = bull ? (ll[i] < c1_l) : (hh[i] > c1_h);
-      if(broke)
-         tr.brk = i;
-     }
-
+   UpdateCISDBreak(bull, i, c1_h, c1_l, hh, ll, tr);
    if(tr.brk < 0)
       return;
 
    tr.since_brk++;
-   if(tr.since_brk > cfg.cisd_lookback)
-     {
-      tr.done = true;
+   if(ShouldStopCISDSearch(cfg, tt[i], c3_end, tr))
       return;
-     }
 
-   bool raw_trig = false;
-   if(tr.ext_idx >= 0 && i > tr.ext_idx)
-      raw_trig = bull ? (cc[i] > tr.level) : (cc[i] < tr.level);
-
-   if(raw_trig && cfg.cisd_mode == CISD_CONFIRMED && !after_c2)
-      tr.trigger_before_c2 = true;
-
-   bool trig = raw_trig && (cfg.cisd_mode == CISD_EARLY || after_c2);
-   if(trig)
-     {
-      double risk = bull ? (tr.level - sl) : (sl - tr.level);
-      double rew  = bull ? (eq - tr.level) : (tr.level - eq);
-      double rr1  = (risk > 0.0) ? rew / risk : 0.0;
-      if(cfg.min_rr <= 0.0 || rr1 >= cfg.min_rr)
-        {
-         cisd.found  = true;
-         cisd.t_leg  = tt[tr.leg_i];
-         cisd.t_trig = tt[i];
-         cisd.level  = tr.level;
-         cisd.rr1    = rr1;
-         if(st == ST_VALID)
-            st = ST_CISD;
-        }
-      tr.done = true;
+   if(TryConfirmCISD(cfg, bull, i, after_c2, eq, sl, tt, cc, tr, cisd, st))
       return;
-     }
 
    UpdateCISDExtreme(bull, i, oo, hh, ll, cc, tr);
   }
@@ -463,7 +500,8 @@ bool UpdateTargets(const bool bull, const datetime t, const double high_i, const
    return(false);
   }
 
-ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const bool bull, const datetime c2_start, const int psec,
+ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                               const bool bull, const datetime c2_start, const int psec,
                                const double c1_h, const double c1_l, const double eq,
                                const double sl, SCisd &cisd, datetime &state_time)
   {
@@ -477,11 +515,11 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const bool bull, const dat
    ENUM_CRT_STATE st = ST_VALID;
 
    SPatternWindow win;
-   if(!ResolvePatternWindow(cfg, c2_start, win))
+   if(!ResolvePatternWindow(cfg, symbol, chart_tf, c2_start, win))
       return(st);
 
-   bool             ltf_mode = (PeriodSeconds(_Period) < psec);
-   ENUM_TIMEFRAMES  tf       = ltf_mode ? (ENUM_TIMEFRAMES)_Period : cfg.htf;
+   bool             ltf_mode = (PeriodSeconds(chart_tf) < psec);
+   ENUM_TIMEFRAMES  tf       = ltf_mode ? chart_tf : cfg.htf;
 
    datetime now_t  = TimeCurrent();
    datetime stop_t = (win.expire_t > 0) ? win.expire_t : now_t;
@@ -490,7 +528,7 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const bool bull, const dat
 
    datetime tt[];
    double   oo[], hh[], ll[], cc[];
-   int n = LoadClosedEvaluationBars(cfg, tf, c2_start, stop_t, tt, oo, hh, ll, cc);
+   int n = LoadClosedEvaluationBars(cfg, symbol, chart_tf, tf, c2_start, stop_t, tt, oo, hh, ll, cc);
    if(n <= 0)
       return(st);
 
@@ -536,7 +574,7 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const bool bull, const dat
          break;
      }
 
-   if(st == ST_VALID && win.expire_t > 0 && iTime(_Symbol, cfg.htf, 0) >= win.expire_t)
+   if(st == ST_VALID && win.expire_t > 0 && iTime(symbol, cfg.htf, 0) >= win.expire_t)
      {
       st = ST_EXPIRED;
       state_time = win.expire_t;
@@ -546,20 +584,112 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const bool bull, const dat
      {
       string break_time   = (tr.brk >= 0) ? TimeToString(tt[tr.brk], TIME_DATE | TIME_MINUTES) : "none";
       string extreme_time = (tr.ext_idx >= 0) ? TimeToString(tt[tr.ext_idx], TIME_DATE | TIME_MINUTES) : "none";
-      DbgLog(cfg, "CISD not found | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
-                  " | mode=" + EnumToString(cfg.cisd_mode) +
-                  " | break=" + break_time +
-                  " | extreme=" + extreme_time +
-                  " | trigger_before_C2_close=" + (tr.trigger_before_c2 ? "yes" : "no") +
-                  " | bars_since_break=" + IntegerToString(tr.since_brk));
+      DbgLog(cfg, symbol, chart_tf, "CISD not found | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
+                                    " | mode=" + EnumToString(cfg.cisd_mode) +
+                                    " | break=" + break_time +
+                                    " | extreme=" + extreme_time +
+                                    " | trigger_before_C2_close=" + (tr.trigger_before_c2 ? "yes" : "no") +
+                                    " | bars_since_break=" + IntegerToString(tr.since_brk));
      }
 
    return(st);
   }
 
-//--- Nhan dien & khop mau CRT (C1 / C2 / ATR)
-bool TryMatchCRT(const SCRTConfig &cfg, const int idx_c2,
-                 const datetime &htf_time[], const double &htf_open[],
+//--- Nhan dien & khop mau CRT (tach don trach nhiem)
+bool ValidateC1AndATR(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                      const int idx_c2, const double c1_rng, const double atr)
+  {
+   if(c1_rng <= 0.0)
+     {
+      Reject(cfg, symbol, chart_tf, idx_c2, "C1 range <= 0");
+      return(false);
+     }
+
+   if(cfg.use_atr_filter)
+     {
+      if(atr <= 0.0 || !MathIsValidNumber(atr))
+        {
+         Reject(cfg, symbol, chart_tf, idx_c2, "ATR khong hop le");
+         return(false);
+        }
+      if(c1_rng < cfg.min_atr_mult * atr || c1_rng > cfg.max_atr_mult * atr)
+        {
+         Reject(cfg, symbol, chart_tf, idx_c2, "C1 ngoai bien ATR");
+         return(false);
+        }
+     }
+
+   return(true);
+  }
+
+bool ResolveCRTDirection(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                         const int idx_c2, const double c1_h, const double c1_l,
+                         const double c2_o, const double c2_h, const double c2_l, const double c2_c,
+                         bool &out_bull)
+  {
+   bool swept_low  = (c2_l < c1_l);
+   bool swept_high = (c2_h > c1_h);
+   if(!swept_low && !swept_high)
+     {
+      Reject(cfg, symbol, chart_tf, idx_c2, "C2 khong quet C1 (inside bar)");
+      return(false);
+     }
+   if(!(c2_c > c1_l && c2_c < c1_h))
+     {
+      Reject(cfg, symbol, chart_tf, idx_c2, "C2 dong cua ngoai range C1 (breakout)");
+      return(false);
+     }
+
+   if(swept_low && !swept_high)
+     {
+      out_bull = true;
+      return(true);
+     }
+   if(swept_high && !swept_low)
+     {
+      out_bull = false;
+      return(true);
+     }
+
+   if(!cfg.allow_double_sweep)
+     {
+      Reject(cfg, symbol, chart_tf, idx_c2, "C2 quet ca hai phia");
+      return(false);
+     }
+
+   out_bull = (c2_c > c2_o);
+   return(true);
+  }
+
+bool PassesCRTFilters(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                      const int idx_c2, const bool bull, const double c1_h, const double c1_l,
+                      const double c1_rng, const double c1_eq, const double c2_h, const double c2_l,
+                      const double c2_c)
+  {
+   if(cfg.max_sweep_depth > 0.0)
+     {
+      double depth = bull ? (c1_l - c2_l) / c1_rng : (c2_h - c1_h) / c1_rng;
+      if(depth > cfg.max_sweep_depth)
+        {
+         Reject(cfg, symbol, chart_tf, idx_c2, "quet qua sau");
+         return(false);
+        }
+     }
+
+   if(cfg.premium_discount)
+     {
+      if((bull && c2_c >= c1_eq) || (!bull && c2_c <= c1_eq))
+        {
+         Reject(cfg, symbol, chart_tf, idx_c2, "khong dung vung premium/discount");
+         return(false);
+        }
+     }
+
+   return(true);
+  }
+
+bool TryMatchCRT(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                 const int idx_c2, const datetime &htf_time[], const double &htf_open[],
                  const double &htf_high[], const double &htf_low[], const double &htf_close[],
                  const double &atr_buf[], SCRTCandidate &out_cand)
   {
@@ -569,26 +699,9 @@ bool TryMatchCRT(const SCRTConfig &cfg, const int idx_c2,
    double c1_l   = htf_low[idx_c1];
    double c1_rng = c1_h - c1_l;
    double c1_eq  = 0.5 * (c1_h + c1_l);
-   if(c1_rng <= 0.0)
-     {
-      Reject(cfg, idx_c2, "C1 range <= 0");
+   double atr    = cfg.use_atr_filter ? atr_buf[idx_c1] : 0.0;
+   if(!ValidateC1AndATR(cfg, symbol, chart_tf, idx_c2, c1_rng, atr))
       return(false);
-     }
-
-   if(cfg.use_atr_filter)
-     {
-      double atr = atr_buf[idx_c1];
-      if(atr <= 0.0 || !MathIsValidNumber(atr))
-        {
-         Reject(cfg, idx_c2, "ATR khong hop le");
-         return(false);
-        }
-      if(c1_rng < cfg.min_atr_mult * atr || c1_rng > cfg.max_atr_mult * atr)
-        {
-         Reject(cfg, idx_c2, "C1 ngoai bien ATR");
-         return(false);
-        }
-     }
 
    double c2_h   = htf_high[idx_c2];
    double c2_l   = htf_low[idx_c2];
@@ -597,56 +710,16 @@ bool TryMatchCRT(const SCRTConfig &cfg, const int idx_c2,
    double c2_rng = c2_h - c2_l;
    if(c2_rng <= 0.0)
      {
-      Reject(cfg, idx_c2, "C2 range <= 0");
-      return(false);
-     }
-
-   bool swept_low  = (c2_l < c1_l);
-   bool swept_high = (c2_h > c1_h);
-   if(!swept_low && !swept_high)
-     {
-      Reject(cfg, idx_c2, "C2 khong quet C1 (inside bar)");
-      return(false);
-     }
-   if(!(c2_c > c1_l && c2_c < c1_h))
-     {
-      Reject(cfg, idx_c2, "C2 dong cua ngoai range C1 (breakout)");
+      Reject(cfg, symbol, chart_tf, idx_c2, "C2 range <= 0");
       return(false);
      }
 
    bool bull = false;
-   if(swept_low && !swept_high)
-      bull = true;
-   else if(swept_high && !swept_low)
-      bull = false;
-   else
-     {
-      if(!cfg.allow_double_sweep)
-        {
-         Reject(cfg, idx_c2, "C2 quet ca hai phia");
-         return(false);
-        }
-      bull = (c2_c > c2_o);
-     }
+   if(!ResolveCRTDirection(cfg, symbol, chart_tf, idx_c2, c1_h, c1_l, c2_o, c2_h, c2_l, c2_c, bull))
+      return(false);
 
-   if(cfg.max_sweep_depth > 0.0)
-     {
-      double depth = bull ? (c1_l - c2_l) / c1_rng : (c2_h - c1_h) / c1_rng;
-      if(depth > cfg.max_sweep_depth)
-        {
-         Reject(cfg, idx_c2, "quet qua sau");
-         return(false);
-        }
-     }
-
-   if(cfg.premium_discount)
-     {
-      if((bull && c2_c >= c1_eq) || (!bull && c2_c <= c1_eq))
-        {
-         Reject(cfg, idx_c2, "khong dung vung premium/discount");
-         return(false);
-        }
-     }
+   if(!PassesCRTFilters(cfg, symbol, chart_tf, idx_c2, bull, c1_h, c1_l, c1_rng, c1_eq, c2_h, c2_l, c2_c))
+      return(false);
 
    out_cand.bull       = bull;
    out_cand.t_c1       = htf_time[idx_c1];
@@ -663,11 +736,11 @@ bool TryMatchCRT(const SCRTConfig &cfg, const int idx_c2,
    return(true);
   }
 
-bool EvaluateCandidate(const SCRTConfig &cfg, const int psec,
-                       SCRTCandidate &cand, SCisd &out_cisd)
+bool EvaluateCandidate(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                       const int psec, SCRTCandidate &cand, SCisd &out_cisd)
   {
    datetime st_time = 0;
-   cand.state = EvaluatePattern(cfg, cand.bull, cand.t_c2, psec,
+   cand.state = EvaluatePattern(cfg, symbol, chart_tf, cand.bull, cand.t_c2, psec,
                                 cand.c1_h, cand.c1_l, cand.c1_eq, cand.sl,
                                 out_cisd, st_time);
    cand.state_time = st_time;
@@ -675,7 +748,7 @@ bool EvaluateCandidate(const SCRTConfig &cfg, const int psec,
   }
 
 //+------------------------------------------------------------------+
-//| NHOM HAM VE BIEU DO                                              |
+//| NHOM HAM VE BIEU DO (TACH DON TRACH NHIEM)                       |
 //+------------------------------------------------------------------+
 void DrawSegment(const string name, const datetime t1, const datetime t2,
                  const double price, const color clr, const ENUM_LINE_STYLE style, const int width)
@@ -769,47 +842,73 @@ void DrawRRLevels(const SCRTConfig &cfg, const string uid, const bool bull,
      }
   }
 
-void DrawPattern(const SCRTConfig &cfg, const SCRTCandidate &cand, const int psec, const SCisd &cisd)
+SPatternPalette BuildPatternPalette(const SCRTConfig &cfg, const SCRTCandidate &cand)
   {
-   string   uid    = IntegerToString((long)cand.t_c1);
-   bool     dead   = (cand.state == ST_INVALID || cand.state == ST_EXPIRED);
-   color    clr    = dead ? cfg.dim_color : (cand.bull ? cfg.bull_color : cfg.bear_color);
-   color    eq_clr = dead ? cfg.dim_color : cfg.eq_color;
-   color    sl_clr = dead ? cfg.dim_color : cfg.sl_color;
-   color    rr_clr = dead ? cfg.dim_color : cfg.rr_color;
-   datetime t_end  = cand.t_c2 + (datetime)(2 * psec);
+   bool dead = (cand.state == ST_INVALID || cand.state == ST_EXPIRED);
+   SPatternPalette pal;
+   pal.main_clr = dead ? cfg.dim_color : (cand.bull ? cfg.bull_color : cfg.bear_color);
+   pal.eq_clr   = dead ? cfg.dim_color : cfg.eq_color;
+   pal.sl_clr   = dead ? cfg.dim_color : cfg.sl_color;
+   pal.rr_clr   = dead ? cfg.dim_color : cfg.rr_color;
+   return(pal);
+  }
 
-   DrawSegment(cfg.prefix + "H_"  + uid, cand.t_c1, t_end, cand.c1_h,  clr,    STYLE_DASH,    cfg.line_width);
-   DrawSegment(cfg.prefix + "L_"  + uid, cand.t_c1, t_end, cand.c1_l,  clr,    STYLE_DASH,    cfg.line_width);
-   DrawSegment(cfg.prefix + "EQ_" + uid, cand.t_c1, t_end, cand.c1_eq, eq_clr, STYLE_DOT,     cfg.line_width);
-   DrawSegment(cfg.prefix + "SL_" + uid, cand.t_c2, t_end, cand.sl,    sl_clr, STYLE_DASHDOT, 1);
+void DrawCRTLevelsAndLabels(const SCRTConfig &cfg, const SCRTCandidate &cand,
+                            const datetime t_end, const SPatternPalette &pal)
+  {
+   string uid = IntegerToString((long)cand.t_c1);
 
-   DrawTextLabel(cfg, cfg.prefix + "LBL_H_"  + uid, t_end, cand.c1_h,  cand.bull ? " C1-H (TP2)" : " C1-H", clr,    ANCHOR_LEFT);
-   DrawTextLabel(cfg, cfg.prefix + "LBL_L_"  + uid, t_end, cand.c1_l,  cand.bull ? " C1-L" : " C1-L (TP2)", clr,    ANCHOR_LEFT);
-   DrawTextLabel(cfg, cfg.prefix + "LBL_EQ_" + uid, t_end, cand.c1_eq, " 50% EQ (TP1)",                 eq_clr, ANCHOR_LEFT);
-   DrawTextLabel(cfg, cfg.prefix + "LBL_SL_" + uid, t_end, cand.sl,    " SL",                           sl_clr, ANCHOR_LEFT);
+   DrawSegment(cfg.prefix + "H_"  + uid, cand.t_c1, t_end, cand.c1_h,  pal.main_clr, STYLE_DASH,    cfg.line_width);
+   DrawSegment(cfg.prefix + "L_"  + uid, cand.t_c1, t_end, cand.c1_l,  pal.main_clr, STYLE_DASH,    cfg.line_width);
+   DrawSegment(cfg.prefix + "EQ_" + uid, cand.t_c1, t_end, cand.c1_eq, pal.eq_clr,   STYLE_DOT,     cfg.line_width);
+   DrawSegment(cfg.prefix + "SL_" + uid, cand.t_c2, t_end, cand.sl,    pal.sl_clr,   STYLE_DASHDOT, 1);
 
+   DrawTextLabel(cfg, cfg.prefix + "LBL_H_"  + uid, t_end, cand.c1_h,  cand.bull ? " C1-H (TP2)" : " C1-H", pal.main_clr, ANCHOR_LEFT);
+   DrawTextLabel(cfg, cfg.prefix + "LBL_L_"  + uid, t_end, cand.c1_l,  cand.bull ? " C1-L" : " C1-L (TP2)", pal.main_clr, ANCHOR_LEFT);
+   DrawTextLabel(cfg, cfg.prefix + "LBL_EQ_" + uid, t_end, cand.c1_eq, " 50% EQ (TP1)",                 pal.eq_clr,   ANCHOR_LEFT);
+   DrawTextLabel(cfg, cfg.prefix + "LBL_SL_" + uid, t_end, cand.sl,    " SL",                           pal.sl_clr,   ANCHOR_LEFT);
+  }
+
+void DrawCRTSignal(const SCRTConfig &cfg, const SCRTCandidate &cand, const SPatternPalette &pal)
+  {
+   string uid = IntegerToString((long)cand.t_c1);
    string sig = (cand.bull ? "CRT+ | " : "CRT- | ") + StateName(cand.state);
+
    if(cand.bull)
      {
-      DrawSignalArrow(cfg.prefix + "ARR_" + uid, cand.t_c2, cand.c2_l - 0.15 * cand.c1_rng, clr, true);
-      DrawTextLabel(cfg, cfg.prefix + "LBL_SIG_" + uid, cand.t_c2, cand.c2_l - 0.32 * cand.c1_rng, sig, clr, ANCHOR_UPPER);
+      DrawSignalArrow(cfg.prefix + "ARR_" + uid, cand.t_c2, cand.c2_l - 0.15 * cand.c1_rng, pal.main_clr, true);
+      DrawTextLabel(cfg, cfg.prefix + "LBL_SIG_" + uid, cand.t_c2, cand.c2_l - 0.32 * cand.c1_rng, sig, pal.main_clr, ANCHOR_UPPER);
      }
    else
      {
-      DrawSignalArrow(cfg.prefix + "ARR_" + uid, cand.t_c2, cand.c2_h + 0.15 * cand.c1_rng, clr, false);
-      DrawTextLabel(cfg, cfg.prefix + "LBL_SIG_" + uid, cand.t_c2, cand.c2_h + 0.32 * cand.c1_rng, sig, clr, ANCHOR_LOWER);
+      DrawSignalArrow(cfg.prefix + "ARR_" + uid, cand.t_c2, cand.c2_h + 0.15 * cand.c1_rng, pal.main_clr, false);
+      DrawTextLabel(cfg, cfg.prefix + "LBL_SIG_" + uid, cand.t_c2, cand.c2_h + 0.32 * cand.c1_rng, sig, pal.main_clr, ANCHOR_LOWER);
      }
+  }
 
-   if(cisd.found)
-     {
-      DrawSegment(cfg.prefix + "CISD_L_" + uid, cisd.t_leg, cisd.t_trig, cisd.level, clr, STYLE_DASHDOT, 1);
-      string txt = cand.bull ? " CISD+ Entry" : " CISD- Entry";
-      if(cfg.show_rr && cisd.rr1 > 0.0)
-         txt += StringFormat(" | R:R %.1f", cisd.rr1);
-      DrawTextLabel(cfg, cfg.prefix + "CISD_T_" + uid, cisd.t_trig, cisd.level, txt, clr, ANCHOR_LEFT);
-      DrawRRLevels(cfg, uid, cand.bull, cisd.t_trig, t_end, cisd.level, cand.sl, rr_clr);
-     }
+void DrawCISDOverlay(const SCRTConfig &cfg, const SCRTCandidate &cand,
+                     const datetime t_end, const SCisd &cisd, const SPatternPalette &pal)
+  {
+   if(!cisd.found)
+      return;
+
+   string uid = IntegerToString((long)cand.t_c1);
+   DrawSegment(cfg.prefix + "CISD_L_" + uid, cisd.t_leg, cisd.t_trig, cisd.level, pal.main_clr, STYLE_DASHDOT, 1);
+   string txt = cand.bull ? " CISD+ Entry" : " CISD- Entry";
+   if(cfg.show_rr && cisd.rr1 > 0.0)
+      txt += StringFormat(" | R:R %.1f", cisd.rr1);
+   DrawTextLabel(cfg, cfg.prefix + "CISD_T_" + uid, cisd.t_trig, cisd.level, txt, pal.main_clr, ANCHOR_LEFT);
+   DrawRRLevels(cfg, uid, cand.bull, cisd.t_trig, t_end, cisd.level, cand.sl, pal.rr_clr);
+  }
+
+void DrawPattern(const SCRTConfig &cfg, const SCRTCandidate &cand, const int psec, const SCisd &cisd)
+  {
+   datetime        t_end = cand.t_c2 + (datetime)(2 * psec);
+   SPatternPalette pal   = BuildPatternPalette(cfg, cand);
+
+   DrawCRTLevelsAndLabels(cfg, cand, t_end, pal);
+   DrawCRTSignal(cfg, cand, pal);
+   DrawCISDOverlay(cfg, cand, t_end, cisd, pal);
   }
 
 //+------------------------------------------------------------------+
@@ -817,10 +916,13 @@ void DrawPattern(const SCRTConfig &cfg, const SCRTCandidate &cand, const int pse
 //+------------------------------------------------------------------+
 int OnInit()
   {
+   const string          symbol   = _Symbol;
+   const ENUM_TIMEFRAMES chart_tf = (ENUM_TIMEFRAMES)_Period;
    SCRTConfig cfg = BuildConfigFromInputs();
+
    if(cfg.use_atr_filter)
      {
-      g_atr_handle = iATR(_Symbol, cfg.htf, cfg.atr_period);
+      g_atr_handle = iATR(symbol, cfg.htf, cfg.atr_period);
       if(g_atr_handle == INVALID_HANDLE)
         {
          Print("Khong the tao handle iATR | GetLastError=", GetLastError());
@@ -829,17 +931,20 @@ int OnInit()
      }
    g_last_htf_bar_time = 0;
    g_last_ltf_bar_time = 0;
-   DbgLog(cfg, "Init | HTF=" + EnumToString(cfg.htf) +
-               " | chartTF=" + EnumToString((ENUM_TIMEFRAMES)_Period) +
-               " | expireBars=" + IntegerToString(cfg.expire_bars) +
-               " | hideFinished=" + (cfg.hide_finished ? "true" : "false"));
+   DbgLog(cfg, symbol, chart_tf, "Init | HTF=" + EnumToString(cfg.htf) +
+                                 " | chartTF=" + EnumToString(chart_tf) +
+                                 " | expireBars=" + IntegerToString(cfg.expire_bars) +
+                                 " | hideFinished=" + (cfg.hide_finished ? "true" : "false"));
    return(INIT_SUCCEEDED);
   }
 
 void OnDeinit(const int reason)
   {
+   const string          symbol   = _Symbol;
+   const ENUM_TIMEFRAMES chart_tf = (ENUM_TIMEFRAMES)_Period;
    SCRTConfig cfg = BuildConfigFromInputs();
-   DbgLog(cfg, "Deinit | reason=" + IntegerToString(reason));
+
+   DbgLog(cfg, symbol, chart_tf, "Deinit | reason=" + IntegerToString(reason));
    if(g_atr_handle != INVALID_HANDLE)
       IndicatorRelease(g_atr_handle);
    ObjectsDeleteAll(0, cfg.prefix);
@@ -851,35 +956,37 @@ int OnCalculate(const int rates_total,
                 const int begin,
                 const double &price[])
   {
+   const string          symbol   = _Symbol;
+   const ENUM_TIMEFRAMES chart_tf = (ENUM_TIMEFRAMES)_Period;
    SCRTConfig cfg = BuildConfigFromInputs();
 
-   datetime cur_htf_t = iTime(_Symbol, cfg.htf, 0);
+   datetime cur_htf_t = iTime(symbol, cfg.htf, 0);
    if(cur_htf_t <= 0)
      {
-      DbgLog(cfg, "Skip | no current HTF bar | tf=" + EnumToString(cfg.htf));
+      DbgLog(cfg, symbol, chart_tf, "Skip | no current HTF bar | tf=" + EnumToString(cfg.htf));
       return(0);
      }
-   datetime cur_ltf_t = iTime(_Symbol, _Period, 0);
+   datetime cur_ltf_t = iTime(symbol, chart_tf, 0);
 
    if(prev_calculated > 0 && cur_htf_t == g_last_htf_bar_time && cur_ltf_t == g_last_ltf_bar_time)
       return(rates_total);
 
-   int bars_htf = iBars(_Symbol, cfg.htf);
+   int bars_htf = iBars(symbol, cfg.htf);
    if(bars_htf < 8)
      {
-      DbgLog(cfg, "Skip | insufficient HTF bars | bars=" + IntegerToString(bars_htf));
+      DbgLog(cfg, symbol, chart_tf, "Skip | insufficient HTF bars | bars=" + IntegerToString(bars_htf));
       return(0);
      }
    int count = MathMin(cfg.lookback_bars, bars_htf - 3);
    if(count < 4)
      {
-      DbgLog(cfg, "Skip | lookback count too small | count=" + IntegerToString(count));
+      DbgLog(cfg, symbol, chart_tf, "Skip | lookback count too small | count=" + IntegerToString(count));
       return(0);
      }
    if(cfg.use_atr_filter && BarsCalculated(g_atr_handle) < count + 1)
      {
-      DbgLog(cfg, "Skip | ATR not ready | calculated=" + IntegerToString(BarsCalculated(g_atr_handle)) +
-                  " | required=" + IntegerToString(count + 1));
+      DbgLog(cfg, symbol, chart_tf, "Skip | ATR not ready | calculated=" + IntegerToString(BarsCalculated(g_atr_handle)) +
+                                    " | required=" + IntegerToString(count + 1));
       return(0);
      }
 
@@ -892,11 +999,11 @@ int OnCalculate(const int rates_total,
    ArraySetAsSeries(htf_close, true);
    ArraySetAsSeries(atr_buf, true);
 
-   int cp_t = CopyTime(_Symbol, cfg.htf, 0, count + 1, htf_time);
-   int cp_o = CopyOpen(_Symbol, cfg.htf, 0, count + 1, htf_open);
-   int cp_h = CopyHigh(_Symbol, cfg.htf, 0, count + 1, htf_high);
-   int cp_l = CopyLow(_Symbol, cfg.htf, 0, count + 1, htf_low);
-   int cp_c = CopyClose(_Symbol, cfg.htf, 0, count + 1, htf_close);
+   int cp_t = CopyTime(symbol, cfg.htf, 0, count + 1, htf_time);
+   int cp_o = CopyOpen(symbol, cfg.htf, 0, count + 1, htf_open);
+   int cp_h = CopyHigh(symbol, cfg.htf, 0, count + 1, htf_high);
+   int cp_l = CopyLow(symbol, cfg.htf, 0, count + 1, htf_low);
+   int cp_c = CopyClose(symbol, cfg.htf, 0, count + 1, htf_close);
    int avail = MathMin(MathMin(cp_t, cp_o), MathMin(MathMin(cp_h, cp_l), cp_c));
    if(cfg.use_atr_filter)
      {
@@ -905,7 +1012,7 @@ int OnCalculate(const int rates_total,
      }
    if(avail < 4)
      {
-      DbgLog(cfg, "Copy chua du du lieu | avail=" + IntegerToString(avail));
+      DbgLog(cfg, symbol, chart_tf, "Copy chua du du lieu | avail=" + IntegerToString(avail));
       return(0);
      }
 
@@ -926,12 +1033,12 @@ int OnCalculate(const int rates_total,
    for(int idx_c2 = first_c2; idx_c2 < max_c1 && drawn < cfg.max_patterns; idx_c2++)
      {
       SCRTCandidate cand;
-      if(!TryMatchCRT(cfg, idx_c2, htf_time, htf_open, htf_high, htf_low, htf_close, atr_buf, cand))
+      if(!TryMatchCRT(cfg, symbol, chart_tf, idx_c2, htf_time, htf_open, htf_high, htf_low, htf_close, atr_buf, cand))
          continue;
 
       accepted++;
       SCisd cisd;
-      if(EvaluateCandidate(cfg, psec, cand, cisd))
+      if(EvaluateCandidate(cfg, symbol, chart_tf, psec, cand, cisd))
         {
          DrawPattern(cfg, cand, psec, cisd);
          drawn++;
@@ -940,11 +1047,11 @@ int OnCalculate(const int rates_total,
          hidden_finished++;
      }
 
-   DbgLog(cfg, "Done | bars_htf=" + IntegerToString(bars_htf) +
-               " | avail=" + IntegerToString(avail) +
-               " | accepted=" + IntegerToString(accepted) +
-               " | hidden_finished=" + IntegerToString(hidden_finished) +
-               " | drawn=" + IntegerToString(drawn));
+   DbgLog(cfg, symbol, chart_tf, "Done | bars_htf=" + IntegerToString(bars_htf) +
+                                 " | avail=" + IntegerToString(avail) +
+                                 " | accepted=" + IntegerToString(accepted) +
+                                 " | hidden_finished=" + IntegerToString(hidden_finished) +
+                                 " | drawn=" + IntegerToString(drawn));
 
    ChartRedraw(0);
    return(rates_total);
