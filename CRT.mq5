@@ -3,7 +3,7 @@
 //|   CRT chuan (C1->C2->C3) + vong doi + CISD + che do hien thi R:R |
 //+------------------------------------------------------------------+
 #property copyright "CRT Blueprint v2"
-#property version   "2.71"
+#property version   "2.73"
 #property indicator_chart_window
 #property indicator_buffers 0
 #property indicator_plots   0
@@ -29,6 +29,19 @@ enum ENUM_RR_DISPLAY_MODE
   {
    RR_LINES_AND_TEXT = 0, // Draw R:R lines and labels for the configured levels
    RR_TEXT_ONLY      = 1  // Show R:R text only in the CISD label
+  };
+
+enum ENUM_SIG_REJECT
+  {
+   REJ_NONE = 0,
+   REJ_BUSY,      // another signalled pattern is still active
+   REJ_USED,      // pattern already produced a signal
+   REJ_NO_CISD,   // CISD not found
+   REJ_STALE,     // CISD did not trigger on the last closed LTF bar
+   REJ_STATE,     // pattern not in CISD state (invalid / expired / ...)
+   REJ_TP1_HIT,   // price already reached TP1 / beyond
+   REJ_RR,        // real R:R below minimum
+   REJ_FILTER     // operational filter rejected
   };
 
 //--- Inputs: HTF
@@ -58,13 +71,19 @@ input bool            InpHideFinished   = true;          // Hide finished patter
 
 //--- Inputs: LTF
 input group "=== LTF Confirmation (CISD) & R:R Display ==="
-input bool                  InpShowCISD     = true;             // Show CISD on the chart timeframe (must be below HTF); CISD is confirmed only after C2 closes
+input ENUM_TIMEFRAMES       InpLTF          = PERIOD_M15;       // LTF used to detect CISD / signals (must be below HTF)
+input bool                  InpShowCISD     = true;             // Show CISD (detected on LTF); confirmed only after C2 closes
 input int                   InpCISDLookback = 48;               // Maximum LTF bars to search after the break
 input double                InpMinRR        = 0.0;              // Minimum R:R to TP1; 0 disables the filter
 input bool                  InpShowRR       = true;             // Show R:R to TP1 in the CISD label
 input ENUM_RR_DISPLAY_MODE InpRRMode      = RR_LINES_AND_TEXT;// R:R display mode
 input string                InpRRSteps      = "1,2,3";          // R levels to draw when line-and-label mode is selected
 input color                 InpRRColor      = clrMediumSlateBlue;// Color for R:R lines and labels
+
+//--- Inputs: Signal layer
+input group "=== Signal Layer (for EA) ==="
+input int             InpSignalScanC2   = 3;             // Number of most recent C2 patterns scanned for fresh signals
+input bool            InpLogSignals     = true;          // Print fresh signals to the Experts tab
 
 //--- Inputs: Labels / debug
 input group "=== Labels & Debug ==="
@@ -104,6 +123,7 @@ struct SCRTConfig
    int                    expire_bars;
    bool                   hide_finished;
 
+   ENUM_TIMEFRAMES        ltf;
    bool                   show_cisd;
    int                    cisd_lookback;
    double                 min_rr;
@@ -111,6 +131,9 @@ struct SCRTConfig
    ENUM_RR_DISPLAY_MODE   rr_mode;
    string                 rr_steps;
    color                  rr_color;
+
+   int                    signal_scan_c2;
+   bool                   log_signals;
 
    bool                   show_labels;
    bool                   enable_debug_log;
@@ -176,10 +199,31 @@ struct SPatternPalette
    color rr_clr;
   };
 
+struct SCRTSignal
+  {
+   bool     valid;
+   bool     bull;
+   datetime id;          // t_c1: pattern identity key
+   datetime t_signal;    // open time of the closed LTF bar that confirmed CISD
+   double   cisd_level;  // CISD level (reference only, not the entry price)
+   double   entry_ref;   // close of the confirming LTF bar (reference entry)
+   double   sl;          // C2 extreme
+   double   tp1;         // 50% EQ of C1
+   double   tp2;         // opposite extreme of C1
+   double   rr_ref;      // R:R to TP1 measured from entry_ref
+  };
+
 //--- Global state
 int      g_atr_handle        = INVALID_HANDLE;
 datetime g_last_htf_bar_time = 0;
 datetime g_last_ltf_bar_time = 0;
+
+//--- Signal layer state
+#define SIGNAL_MEMORY 64
+datetime      g_used_ids[];             // pattern ids that already produced a signal
+datetime      g_sig_last_bar = 0;       // last closed LTF bar already polled
+datetime      g_active_id    = 0;       // pattern currently held as "active" (0 = none)
+SCRTCandidate g_active;
 
 //+------------------------------------------------------------------+
 //| NHOM HAM THUAN LOGIC (KHONG VE CHART, TRUYEN RO SYMBOL)          |
@@ -205,6 +249,7 @@ SCRTConfig BuildConfigFromInputs()
    cfg.expire_bars        = InpExpireBars;
    cfg.hide_finished      = InpHideFinished;
 
+   cfg.ltf                = InpLTF;
    cfg.show_cisd          = InpShowCISD;
    cfg.cisd_lookback      = InpCISDLookback;
    cfg.min_rr             = InpMinRR;
@@ -212,6 +257,9 @@ SCRTConfig BuildConfigFromInputs()
    cfg.rr_mode            = InpRRMode;
    cfg.rr_steps           = InpRRSteps;
    cfg.rr_color           = InpRRColor;
+
+   cfg.signal_scan_c2     = InpSignalScanC2;
+   cfg.log_signals        = InpLogSignals;
 
    cfg.show_labels        = InpShowLabels;
    cfg.enable_debug_log   = InpEnableDebugLog;
@@ -505,8 +553,7 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const string symbol, const
    if(!ResolvePatternWindow(cfg, symbol, chart_tf, c2_start, win))
       return(st);
 
-   bool             ltf_mode = (PeriodSeconds(chart_tf) < psec);
-   ENUM_TIMEFRAMES  tf       = ltf_mode ? chart_tf : cfg.htf;
+   ENUM_TIMEFRAMES  tf       = cfg.ltf;
 
    datetime now_t  = TimeCurrent();
    datetime stop_t = (win.expire_t > 0) ? win.expire_t : now_t;
@@ -519,7 +566,7 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const string symbol, const
    if(n <= 0)
       return(st);
 
-   bool want_cisd = (cfg.show_cisd && ltf_mode);
+   bool want_cisd = cfg.show_cisd;
    SCisdTracker tr;
    tr.done              = !want_cisd;
    tr.brk               = -1;
@@ -896,6 +943,219 @@ void DrawPattern(const SCRTConfig &cfg, const SCRTCandidate &cand, const int pse
   }
 
 //+------------------------------------------------------------------+
+//| LOP TIN HIEU (SIGNAL LAYER) - KHONG VE, KHONG DAT LENH           |
+//| Moi nen LTF dong -> toi da 1 tin hieu moi (su kien, khong phai   |
+//| trang thai). Moi mo hinh (t_c1) chi phat 1 lan. Mot mo hinh hoat |
+//| dong tai mot thoi diem cho den khi no ket thuc hoac duoc Release |
+//+------------------------------------------------------------------+
+string RejectName(const ENUM_SIG_REJECT r)
+  {
+   switch(r)
+     {
+      case REJ_NONE:    return "NONE";
+      case REJ_BUSY:    return "BUSY";
+      case REJ_USED:    return "USED";
+      case REJ_NO_CISD: return "NO_CISD";
+      case REJ_STALE:   return "STALE";
+      case REJ_STATE:   return "STATE";
+      case REJ_TP1_HIT: return "TP1_HIT";
+      case REJ_RR:      return "RR";
+      case REJ_FILTER:  return "FILTER";
+     }
+   return "";
+  }
+
+bool CRTSignal_IsUsed(const datetime id)
+  {
+   int n = ArraySize(g_used_ids);
+   for(int i = 0; i < n; i++)
+      if(g_used_ids[i] == id)
+         return(true);
+   return(false);
+  }
+
+void CRTSignal_MarkUsed(const datetime id)
+  {
+   if(CRTSignal_IsUsed(id))
+      return;
+   int n = ArraySize(g_used_ids);
+   if(n >= SIGNAL_MEMORY)
+     {
+      for(int i = 1; i < n; i++)
+         g_used_ids[i - 1] = g_used_ids[i];
+      n--;
+     }
+   ArrayResize(g_used_ids, n + 1);
+   g_used_ids[n] = id;
+  }
+
+// Goi khi lenh da dong / EA muon cho phep tin hieu ke tiep
+void CRTSignal_Release()
+  {
+   g_active_id = 0;
+  }
+
+// true neu mo hinh da phat tin hieu truoc do van chua ket thuc
+bool CRTSignal_IsBusy(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf, const int psec)
+  {
+   if(g_active_id == 0)
+      return(false);
+
+   SCisd    c;
+   datetime st_time = 0;
+   ENUM_CRT_STATE st = EvaluatePattern(cfg, symbol, chart_tf, g_active.bull, g_active.t_c2, psec,
+                                       g_active.c1_h, g_active.c1_l, g_active.c1_eq, g_active.sl,
+                                       c, st_time);
+   if(IsFinishedState(st))
+     {
+      g_active_id = 0;
+      return(false);
+     }
+   return(true);
+  }
+
+// Cho gan bo loc van hanh (phien, spread, bias HTF...) - hien tai luon cho qua
+bool CRTSignal_PassesFilters(const SCRTConfig &cfg, const SCRTSignal &sig)
+  {
+   return(true);
+  }
+
+bool CRTSignal_Build(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf, const int psec,
+                     const SCRTCandidate &cand, const datetime bar1_t, const double bar1_close,
+                     SCRTSignal &sig, ENUM_SIG_REJECT &why)
+  {
+   why = REJ_NONE;
+
+   SCisd    cisd;
+   datetime st_time = 0;
+   ENUM_CRT_STATE st = EvaluatePattern(cfg, symbol, chart_tf, cand.bull, cand.t_c2, psec,
+                                       cand.c1_h, cand.c1_l, cand.c1_eq, cand.sl, cisd, st_time);
+
+   if(!cisd.found)
+     {
+      why = REJ_NO_CISD;
+      return(false);
+     }
+   if(cisd.t_trig != bar1_t)
+     {
+      why = REJ_STALE;
+      return(false);
+     }
+   if(st != ST_CISD)
+     {
+      why = (st == ST_TP1 || st == ST_TP2) ? REJ_TP1_HIT : REJ_STATE;
+      return(false);
+     }
+
+   double tp1  = cand.c1_eq;
+   double tp2  = cand.bull ? cand.c1_h : cand.c1_l;
+   double risk = cand.bull ? (bar1_close - cand.sl) : (cand.sl - bar1_close);
+   double rew  = cand.bull ? (tp1 - bar1_close)     : (bar1_close - tp1);
+   if(risk <= 0.0 || rew <= 0.0)
+     {
+      why = REJ_TP1_HIT;
+      return(false);
+     }
+
+   double rr = rew / risk;
+   if(cfg.min_rr > 0.0 && rr < cfg.min_rr)
+     {
+      why = REJ_RR;
+      return(false);
+     }
+
+   sig.valid      = true;
+   sig.bull       = cand.bull;
+   sig.id         = cand.t_c1;
+   sig.t_signal   = bar1_t;
+   sig.cisd_level = cisd.level;
+   sig.entry_ref  = bar1_close;
+   sig.sl         = cand.sl;
+   sig.tp1        = tp1;
+   sig.tp2        = tp2;
+   sig.rr_ref     = rr;
+
+   if(!CRTSignal_PassesFilters(cfg, sig))
+     {
+      sig.valid = false;
+      why = REJ_FILTER;
+      return(false);
+     }
+   return(true);
+  }
+
+// Goi moi lan co nen LTF moi. Tra ve true neu co tin hieu moi (chi lay cai moi nhat).
+bool CRTSignal_Poll(const SCRTConfig &cfg, const string symbol, const ENUM_TIMEFRAMES chart_tf,
+                    const int psec, const int avail, const datetime &htf_time[], const double &htf_open[],
+                    const double &htf_high[], const double &htf_low[], const double &htf_close[],
+                    const double &atr_buf[], SCRTSignal &sig)
+  {
+   sig.valid = false;
+
+   datetime bar1_t = iTime(symbol, cfg.ltf, 1);
+   if(bar1_t <= 0)
+      return(false);
+   if(bar1_t == g_sig_last_bar)
+      return(false);
+   g_sig_last_bar = bar1_t;
+
+   if(CRTSignal_IsBusy(cfg, symbol, chart_tf, psec))
+     {
+      DbgLog(cfg, symbol, chart_tf, "Signal skip | " + RejectName(REJ_BUSY) +
+                                    " | active=" + TimeToString(g_active_id, TIME_DATE | TIME_MINUTES));
+      return(false);
+     }
+
+   double bar1_close = iClose(symbol, cfg.ltf, 1);
+   int    max_c1     = avail - 1;
+   int    last_c2    = MathMin(cfg.signal_scan_c2, max_c1 - 1);
+
+   for(int idx_c2 = 1; idx_c2 <= last_c2; idx_c2++)
+     {
+      SCRTCandidate cand;
+      if(!TryMatchCRT(cfg, symbol, chart_tf, idx_c2, htf_time, htf_open, htf_high, htf_low, htf_close, atr_buf, cand))
+         continue;
+
+      if(CRTSignal_IsUsed(cand.t_c1))
+        {
+         DbgLog(cfg, symbol, chart_tf, "Signal skip | " + RejectName(REJ_USED) +
+                                       " | id=" + TimeToString(cand.t_c1, TIME_DATE | TIME_MINUTES));
+         continue;
+        }
+
+      ENUM_SIG_REJECT why = REJ_NONE;
+      if(!CRTSignal_Build(cfg, symbol, chart_tf, psec, cand, bar1_t, bar1_close, sig, why))
+        {
+         if(why != REJ_NO_CISD && why != REJ_STALE)
+            DbgLog(cfg, symbol, chart_tf, "Signal reject | " + RejectName(why) +
+                                          " | id=" + TimeToString(cand.t_c1, TIME_DATE | TIME_MINUTES));
+         continue;
+        }
+
+      CRTSignal_MarkUsed(cand.t_c1);
+      g_active    = cand;
+      g_active_id = cand.t_c1;
+      return(true);
+     }
+
+   sig.valid = false;
+   return(false);
+  }
+
+void CRTSignal_Log(const string symbol, const SCRTSignal &sig)
+  {
+   Print("[CRT_SIGNAL | ", symbol, "] ", (sig.bull ? "BUY" : "SELL"),
+         " | id=", TimeToString(sig.id, TIME_DATE | TIME_MINUTES),
+         " | bar=", TimeToString(sig.t_signal, TIME_DATE | TIME_MINUTES),
+         " | cisd=", DoubleToString(sig.cisd_level, _Digits),
+         " | entryRef=", DoubleToString(sig.entry_ref, _Digits),
+         " | SL=", DoubleToString(sig.sl, _Digits),
+         " | TP1=", DoubleToString(sig.tp1, _Digits),
+         " | TP2=", DoubleToString(sig.tp2, _Digits),
+         " | R:R=", DoubleToString(sig.rr_ref, 2));
+  }
+
+//+------------------------------------------------------------------+
 //| VONG DOI MQL5                                                    |
 //+------------------------------------------------------------------+
 int OnInit()
@@ -903,6 +1163,21 @@ int OnInit()
    const string          symbol   = _Symbol;
    const ENUM_TIMEFRAMES chart_tf = (ENUM_TIMEFRAMES)_Period;
    SCRTConfig cfg = BuildConfigFromInputs();
+
+   int htf_sec = PeriodSeconds(cfg.htf);
+   int ltf_sec = PeriodSeconds(cfg.ltf);
+   if(htf_sec <= 0 || ltf_sec <= 0 || ltf_sec >= htf_sec)
+     {
+      Print("Cau hinh khung thoi gian khong hop le: LTF phai nho hon HTF | HTF=", EnumToString(cfg.htf),
+            " | LTF=", EnumToString(cfg.ltf));
+      return(INIT_PARAMETERS_INCORRECT);
+     }
+   if(cfg.wait_c3_closed)
+      Print("Canh bao: InpWaitC3Closed=true khong phu hop voi lop tin hieu (CISD dien ra trong C3). Lop tin hieu van quet C2 tu nen HTF da dong gan nhat.");
+   int ltf_per_htf = htf_sec / ltf_sec;
+   if(cfg.cisd_lookback > ltf_per_htf * (cfg.expire_bars > 0 ? cfg.expire_bars : 1))
+      Print("Canh bao: InpCISDLookback (", cfg.cisd_lookback, ") lon hon so nen LTF trong cua so mo hinh (",
+            ltf_per_htf * (cfg.expire_bars > 0 ? cfg.expire_bars : 1), ")");
 
    if(cfg.use_atr_filter)
      {
@@ -916,6 +1191,7 @@ int OnInit()
    g_last_htf_bar_time = 0;
    g_last_ltf_bar_time = 0;
    DbgLog(cfg, symbol, chart_tf, "Init | HTF=" + EnumToString(cfg.htf) +
+                                 " | LTF=" + EnumToString(cfg.ltf) +
                                  " | chartTF=" + EnumToString(chart_tf) +
                                  " | expireBars=" + IntegerToString(cfg.expire_bars) +
                                  " | hideFinished=" + (cfg.hide_finished ? "true" : "false"));
@@ -950,7 +1226,12 @@ int OnCalculate(const int rates_total,
       DbgLog(cfg, symbol, chart_tf, "Skip | no current HTF bar | tf=" + EnumToString(cfg.htf));
       return(0);
      }
-   datetime cur_ltf_t = iTime(symbol, chart_tf, 0);
+   datetime cur_ltf_t = iTime(symbol, cfg.ltf, 0);
+   if(cur_ltf_t <= 0 || iBars(symbol, cfg.ltf) < 10)
+     {
+      DbgLog(cfg, symbol, chart_tf, "Skip | LTF data not ready | tf=" + EnumToString(cfg.ltf));
+      return(0);
+     }
 
    if(prev_calculated > 0 && cur_htf_t == g_last_htf_bar_time && cur_ltf_t == g_last_ltf_bar_time)
       return(rates_total);
@@ -1031,6 +1312,11 @@ int OnCalculate(const int rates_total,
          hidden_finished++;
      }
 
+   SCRTSignal sig;
+   if(CRTSignal_Poll(cfg, symbol, chart_tf, psec, avail, htf_time, htf_open, htf_high, htf_low, htf_close, atr_buf, sig)
+      && cfg.log_signals)
+      CRTSignal_Log(symbol, sig);
+
    DbgLog(cfg, symbol, chart_tf, "Done | bars_htf=" + IntegerToString(bars_htf) +
                                  " | avail=" + IntegerToString(avail) +
                                  " | accepted=" + IntegerToString(accepted) +
@@ -1041,3 +1327,4 @@ int OnCalculate(const int rates_total,
    return(rates_total);
   }
 //+------------------------------------------------------------------+
+
