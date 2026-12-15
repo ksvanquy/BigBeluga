@@ -3,7 +3,7 @@
 //|   CRT chuan (C1->C2->C3) + vong doi + CISD + che do hien thi R:R |
 //+------------------------------------------------------------------+
 #property copyright "CRT Blueprint v2"
-#property version   "2.70"
+#property version   "2.71"
 #property indicator_chart_window
 #property indicator_buffers 0
 #property indicator_plots   0
@@ -29,12 +29,6 @@ enum ENUM_RR_DISPLAY_MODE
   {
    RR_LINES_AND_TEXT = 0, // Draw R:R lines and labels for the configured levels
    RR_TEXT_ONLY      = 1  // Show R:R text only in the CISD label
-  };
-
-enum ENUM_CISD_CONFIRM_MODE
-  {
-   CISD_EARLY     = 0, // Allow CISD triggers during C2 using closed LTF bars
-   CISD_CONFIRMED = 1  // Allow CISD triggers only after C2 closes
   };
 
 //--- Inputs: HTF
@@ -64,8 +58,7 @@ input bool            InpHideFinished   = true;          // Hide finished patter
 
 //--- Inputs: LTF
 input group "=== LTF Confirmation (CISD) & R:R Display ==="
-input bool                  InpShowCISD     = true;             // Show CISD on the chart timeframe (must be below HTF)
-input ENUM_CISD_CONFIRM_MODE InpCISDMode    = CISD_CONFIRMED;   // EARLY: during C2; CONFIRMED: after C2 closes
+input bool                  InpShowCISD     = true;             // Show CISD on the chart timeframe (must be below HTF); CISD is confirmed only after C2 closes
 input int                   InpCISDLookback = 48;               // Maximum LTF bars to search after the break
 input double                InpMinRR        = 0.0;              // Minimum R:R to TP1; 0 disables the filter
 input bool                  InpShowRR       = true;             // Show R:R to TP1 in the CISD label
@@ -112,7 +105,6 @@ struct SCRTConfig
    bool                   hide_finished;
 
    bool                   show_cisd;
-   ENUM_CISD_CONFIRM_MODE cisd_mode;
    int                    cisd_lookback;
    double                 min_rr;
    bool                   show_rr;
@@ -172,7 +164,6 @@ struct SCisdTracker
    int      ext_idx;
    int      leg_i;
    int      since_brk;
-   bool     trigger_before_c2;
    double   ext_ref;
    double   level;
   };
@@ -215,7 +206,6 @@ SCRTConfig BuildConfigFromInputs()
    cfg.hide_finished      = InpHideFinished;
 
    cfg.show_cisd          = InpShowCISD;
-   cfg.cisd_mode          = InpCISDMode;
    cfg.cisd_lookback      = InpCISDLookback;
    cfg.min_rr             = InpMinRR;
    cfg.show_rr            = InpShowRR;
@@ -411,18 +401,15 @@ void UpdateCISDBreak(const bool bull, const int i, const double c1_h, const doub
       tr.brk = i;
   }
 
+// CISD chi duoc xac nhan sau khi C2 dong (after_c2 == true)
 bool TryConfirmCISD(const SCRTConfig &cfg, const bool bull, const int i, const bool after_c2,
                     const double eq, const double sl, const datetime &tt[], const double &cc[],
                     SCisdTracker &tr, SCisd &cisd, ENUM_CRT_STATE &st)
   {
-   bool raw_trig = false;
-   if(tr.ext_idx >= 0 && i > tr.ext_idx)
-      raw_trig = bull ? (cc[i] > tr.level) : (cc[i] < tr.level);
+   if(!after_c2 || tr.ext_idx < 0 || i <= tr.ext_idx)
+      return(false);
 
-   if(raw_trig && cfg.cisd_mode == CISD_CONFIRMED && !after_c2)
-      tr.trigger_before_c2 = true;
-
-   bool trig = raw_trig && (cfg.cisd_mode == CISD_EARLY || after_c2);
+   bool trig = bull ? (cc[i] > tr.level) : (cc[i] < tr.level);
    if(!trig)
       return(false);
 
@@ -539,7 +526,6 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const string symbol, const
    tr.ext_idx           = -1;
    tr.leg_i             = -1;
    tr.since_brk         = 0;
-   tr.trigger_before_c2 = false;
    tr.ext_ref           = bull ? DBL_MAX : -DBL_MAX;
    tr.level             = 0.0;
 
@@ -585,10 +571,8 @@ ENUM_CRT_STATE EvaluatePattern(const SCRTConfig &cfg, const string symbol, const
       string break_time   = (tr.brk >= 0) ? TimeToString(tt[tr.brk], TIME_DATE | TIME_MINUTES) : "none";
       string extreme_time = (tr.ext_idx >= 0) ? TimeToString(tt[tr.ext_idx], TIME_DATE | TIME_MINUTES) : "none";
       DbgLog(cfg, symbol, chart_tf, "CISD not found | C2=" + TimeToString(c2_start, TIME_DATE | TIME_MINUTES) +
-                                    " | mode=" + EnumToString(cfg.cisd_mode) +
                                     " | break=" + break_time +
                                     " | extreme=" + extreme_time +
-                                    " | trigger_before_C2_close=" + (tr.trigger_before_c2 ? "yes" : "no") +
                                     " | bars_since_break=" + IntegerToString(tr.since_brk));
      }
 
